@@ -7,11 +7,18 @@
 # (모델은 python m701_train_classifier.py 로 만든다.)
 # models/forecast_*.joblib 이 있으면 10분 뒤 예상 값도 보여 준다.
 # (모델은 python m701_train_forecast.py 로 만든다.)
+#
+# 브라우저로 페이지를 처음 열어야 수집이 시작된다. (Streamlit 은 접속이 있어야 코드를 실행한다.)
+# 라즈베리파이를 켜자마자 자동으로 수집하려면 수집은 m701_csv.py 에 맡기고
+# 대시보드는 그 파일을 따라 읽게 한다. 이때는 센서를 열지 않는다.
+#   streamlit run m701_dashboard.py -- --follow
 
+import argparse
 import csv
 import glob
 import json
 import os
+import sys
 import threading
 import time
 from collections import deque
@@ -268,9 +275,127 @@ class Collector:
             return list(self.rows), self.count
 
 
+# --follow: 센서 대신 다른 프로그램(m701_csv.py)이 저장 중인 CSV 를 따라 읽는다.
+# 가장 최근 session_*.csv 를 읽고, 새 파일이 생기면 그 파일로 옮겨 간다.
+# Collector 와 쓰는 법(rows, status, connected, snapshot)이 같아서 화면 코드는 그대로 쓴다.
+class FileFollower:
+
+    def __init__(self, path):
+        self.lock = threading.Lock()
+        self.rows = deque(maxlen=MAX_ROWS)
+        self.status = "수집 파일을 찾는 중..."
+        self.connected = False
+        self.count = 0
+        self.fixed = path
+        self.csv_file = path or "(아직 없음)"
+
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def newest(self):
+        if self.fixed:
+            return self.fixed if os.path.exists(self.fixed) else None
+        files = glob.glob(os.path.join(DATA_DIR, "session_*.csv"))
+        return max(files, key=os.path.getmtime) if files else None
+
+    def to_row(self, record):
+        return {
+            "time": datetime.fromisoformat(record["timestamp"]).replace(tzinfo=None),
+            "eco2": int(record["eco2_raw"]),
+            "tvoc": int(record["tvoc_raw"]),
+            "ech2o": int(record["ech2o_raw"]),
+            "pm25": int(record["pm25_raw"]),
+            "pm10": int(record["pm10_raw"]),
+            "temperature": decode_hex(record["temperature_hex"]),
+            "humidity": decode_hex(record["humidity_hex"])
+        }
+
+    def run(self):
+
+        file = None
+        path = None
+        header = None
+        buffer = ""
+        last_new = time.time()
+
+        while True:
+            newest = self.newest()
+
+            if newest is None:
+                self.connected = False
+                self.status = ("수집 파일이 없습니다. m701_csv.py 를 먼저 켜세요. "
+                               f"{RETRY_SECONDS}초 뒤 다시 찾습니다.")
+                time.sleep(RETRY_SECONDS)
+                continue
+
+            if newest != path:
+                if file is not None:
+                    file.close()
+                path = newest
+                file = open(path, newline="", encoding="utf-8")
+                header = None
+                buffer = ""
+                self.csv_file = path
+                with self.lock:
+                    self.rows.clear()
+
+            # 쓰는 중인 마지막 줄은 다음에 마저 읽는다.
+            buffer += file.read()
+            *lines, buffer = buffer.split("\n")
+            rows = []
+
+            for line in lines:
+                if not line.strip():
+                    continue
+
+                values = next(csv.reader([line]))
+
+                if header is None:
+                    header = values
+                    continue
+
+                try:
+                    rows.append(self.to_row(dict(zip(header, values))))
+                except (KeyError, ValueError):
+                    continue
+
+            if rows:
+                last_new = time.time()
+                with self.lock:
+                    self.rows.extend(rows)
+                    self.count += len(rows)
+
+            if time.time() - last_new > 30:
+                self.connected = False
+                self.status = ("30초 넘게 새 데이터가 없습니다. "
+                               "m701_csv.py 가 실행 중인지 확인하세요.")
+            else:
+                self.connected = True
+                self.status = f"파일 따라 읽는 중 ({os.path.basename(path)})"
+
+            time.sleep(1)
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.rows), self.count
+
+
+def parse_args():
+
+    # streamlit run m701_dashboard.py -- --follow  처럼 -- 뒤의 옵션을 읽는다.
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--follow", action="store_true",
+                        help="센서를 열지 않고 m701_csv.py 가 저장 중인 CSV 를 따라 읽기")
+    parser.add_argument("--input",
+                        help="--follow 로 읽을 파일 (없으면 가장 최근 data/session_*.csv)")
+    args, _ = parser.parse_known_args(sys.argv[1:])
+    return args
+
+
 # 브라우저를 여러 개 열거나 화면이 다시 그려져도 수집기는 하나만 돈다.
 @st.cache_resource
-def get_collector():
+def get_collector(follow, path):
+    if follow:
+        return FileFollower(path)
     return Collector()
 
 
@@ -808,7 +933,7 @@ def overview_page():
     with st.sidebar:
         st.header("설정")
         minutes = st.slider("그래프에 보여 줄 시간(분)", 1, 60, 10)
-        st.caption(f"저장 파일: {collector.csv_file}")
+        st.caption(f"{'읽는 파일' if ARGS.follow else '저장 파일'}: {collector.csv_file}")
         st.caption("판단 기준: 학교 교실 공기질 유지 기준")
         for name, unit, limit in STANDARDS.values():
             st.caption(f"- {name}: {limit:,} {unit}")
@@ -822,7 +947,8 @@ def overview_page():
 
 st.set_page_config(page_title="라온마루 공기질", layout="wide")
 
-collector = get_collector()
+ARGS = parse_args()
+collector = get_collector(ARGS.follow, ARGS.input)
 
 page = st.navigation([
     st.Page(chart_page, title="그래프", url_path="chart", default=True),
